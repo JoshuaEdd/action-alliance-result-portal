@@ -3,6 +3,7 @@ import { useSubmission } from '../../context/SubmissionContext';
 import { useAuth } from '../../../context/AuthContext';
 import { logCapture } from '../../../api/offlineQueue';
 import { api } from '../../../api/client';
+import { getDeviceInfo } from '../../utils/deviceInfo';
 import CameraCapture from '../CameraCapture';
 import ActionBar from '../ActionBar';
 
@@ -84,13 +85,42 @@ export default function PhotoCaptureStep() {
     }
   }, [requestGps]);
 
-  const handleCapture = (key) => (blob, previewDataUrl, capturedAt) => {
+  const handleCapture = (key) => (blob, previewDataUrl, capturedAt, captureInfo) => {
     setPhotos((p) => ({ ...p, [key]: blob }));
     // previewDataUrl is a data: URL minted synchronously from the canvas at
     // shutter press — guaranteed to render in the <img> on every device. It
     // lives in context so the review survives navigating away and back.
     setPhotoPreviews((p) => ({ ...p, [key]: previewDataUrl }));
-    setPhotoMeta((m) => ({ ...m, [key]: capturedAt }));
+    // Per-photo metadata captured at THIS shutter press: time, the GPS fix
+    // held when the photo was taken, its human-readable place and device
+    // details. This object is stored with the photo in the offline queue too.
+    const deviceInfo = getDeviceInfo();
+    // This capture path draws the watermark onto the full video frame and
+    // exports it as JPEG through the canvas — recorded as app processing,
+    // with no crop, edit or external modification.
+    const modification = {
+      source: 'live_camera',
+      processed: true,
+      edited: false,
+      cropped: false,
+      modified: false,
+      operations: ['watermark_overlay', 'jpeg_reencode'],
+      ...(captureInfo?.originalDimensions
+        ? { originalDimensions: captureInfo.originalDimensions }
+        : {}),
+    };
+    setPhotoMeta((m) => ({
+      ...m,
+      [key]: {
+        capturedAt,
+        lat: gps?.lat ?? null,
+        lng: gps?.lng ?? null,
+        accuracy: gps?.accuracy ?? null,
+        place: gps?.placeName || gps?.street || null,
+        deviceInfo,
+        modification,
+      },
+    }));
     if (import.meta.env.DEV) {
       console.info('[capture]', {
         slot: key,
@@ -106,6 +136,8 @@ export default function PhotoCaptureStep() {
       lat: gps?.lat ?? null,
       lng: gps?.lng ?? null,
       accuracy: gps?.accuracy ?? null,
+      deviceInfo,
+      modification,
     }).catch(() => {});
   };
 
@@ -208,7 +240,9 @@ export default function PhotoCaptureStep() {
               />
               {photoMeta[s.key] && (
                 <p className="capture-time">
-                  Captured {new Date(photoMeta[s.key]).toLocaleString()}
+                  Captured {new Date(photoMeta[s.key].capturedAt).toLocaleString()}
+                  {photoMeta[s.key].place ? ` · ${photoMeta[s.key].place}` : ''}
+                  {photoMeta[s.key].accuracy != null ? ` · ±${Math.round(photoMeta[s.key].accuracy)}m` : ''}
                 </p>
               )}
             </div>

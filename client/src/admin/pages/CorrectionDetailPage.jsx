@@ -5,6 +5,8 @@ import { useAuth } from '../../context/AuthContext';
 import { api } from '../../api/client';
 import Layout from '../components/Layout';
 import Breadcrumbs from '../components/Breadcrumbs';
+import PhotoMetaDetails from '../components/PhotoMetaDetails';
+import { downloadPhoto, modificationSummary, photoFileBase } from '../utils/photoActions';
 
 const fmt = (iso) => {
   const d = new Date(iso);
@@ -13,7 +15,7 @@ const fmt = (iso) => {
 
 const STATUS_PILL = { pending: 'correction_pending', approved: 'submitted', rejected: 'flagged' };
 
-function PhotoTile({ label, token, photo, getUrl, onOpen }) {
+function PhotoTile({ label, token, photo, getUrl, onOpen, kind = 'submission' }) {
   const [url, setUrl] = useState(null);
   const [error, setError] = useState(null);
 
@@ -28,12 +30,42 @@ function PhotoTile({ label, token, photo, getUrl, onOpen }) {
 
   return (
     <div className="ph-wrap">
-      <button type="button" className="ph" onClick={() => onOpen && onOpen({ label, url })} disabled={!url || !!error} title="Click to view full size">
+      <button
+        type="button"
+        className="ph"
+        onClick={() =>
+          onOpen &&
+          onOpen({
+            label,
+            url,
+            capturedAt: photo?.captured_at,
+            place: photo?.capture_place,
+            lat: photo?.capture_lat,
+            lng: photo?.capture_lng,
+            accuracy: photo?.gps_accuracy,
+            photoType: photo?.photo_type || label,
+            kind,
+            photo,
+          })
+        }
+        disabled={!url || !!error}
+        title="Click to view full size"
+      >
         {photo ? (error ? `${label}\nerror loading photo` : <img src={url} alt={label} />) : `${label}\nnot attached`}
       </button>
       <div className="ph-caption">
         <span className="ph-caption-label">{label}</span>
         {photo?.captured_at && <span className="ph-caption-time">{fmt(photo.captured_at)}</span>}
+        {photo?.capture_place && <span className="ph-caption-place">{photo.capture_place}</span>}
+        {photo?.capture_lat != null && photo?.capture_lng != null && (
+          <span className="ph-caption-place">
+            {Number(photo.capture_lat).toFixed(5)}, {Number(photo.capture_lng).toFixed(5)}
+            {photo.gps_accuracy != null ? ` · ±${Math.round(photo.gps_accuracy)}m` : ''}
+          </span>
+        )}
+        {modificationSummary(photo) && (
+          <span className="ph-caption-place">{modificationSummary(photo)}</span>
+        )}
       </div>
     </div>
   );
@@ -104,6 +136,21 @@ export default function CorrectionDetailPage() {
     for (const p of detail?.originalPartyVotes || []) map[p.party_id] = `${p.abbreviation} (${p.name})`;
     return (partyId) => map[partyId] || partyId.slice(0, 8);
   }, [detail]);
+
+  const handleDownload = async (format) => {
+    if (!lightbox?.photo?.id) return;
+    try {
+      await downloadPhoto({
+        token,
+        photoId: lightbox.photo.id,
+        kind: lightbox.kind || 'submission',
+        format,
+        filenameBase: photoFileBase(detail?.reference_number, lightbox.photoType || lightbox.label),
+      });
+    } catch (err) {
+      setLightbox((l) => (l ? { ...l, error: err.message || 'Could not download photo' } : l));
+    }
+  };
 
   const decide = async (approved) => {
     setDecisionError(null);
@@ -196,7 +243,7 @@ export default function CorrectionDetailPage() {
       <div className="detail-photo-grid is-administrative" style={{ marginBottom: 24 }}>
         {detail.evidencePhotos?.length
           ? detail.evidencePhotos.map((p) => (
-            <PhotoTile key={p.id} label="Correction evidence" token={token} photo={p} getUrl={api.getCorrectionPhotoUrl} onOpen={setLightbox} />
+            <PhotoTile key={p.id} label="Correction evidence" token={token} photo={p} getUrl={api.getCorrectionPhotoUrl} onOpen={setLightbox} kind="evidence" />
           ))
           : 'No additional evidence attached.'}
       </div>
@@ -273,7 +320,16 @@ export default function CorrectionDetailPage() {
                 {lightbox && (
                   <>
                     <img className="lightbox-img" src={lightbox.url} alt={lightbox.label} />
-                    <div className="lightbox-meta">{lightbox.label} — click outside or press ESC to close</div>
+                    <div className="lightbox-meta">
+                      <div>{lightbox.label}</div>
+                      <PhotoMetaDetails photo={lightbox.photo} />
+                      <div style={{ display: 'flex', gap: 8, marginTop: 8, flexWrap: 'wrap' }}>
+                        <button type="button" className="btn btn-secondary" style={{ minHeight: 32, padding: '0 12px', fontSize: 12 }} onClick={() => handleDownload('jpeg')}>Download JPEG</button>
+                        <button type="button" className="btn btn-secondary" style={{ minHeight: 32, padding: '0 12px', fontSize: 12 }} onClick={() => handleDownload('png')}>Download PNG</button>
+                      </div>
+                      {lightbox.error && <div style={{ color: 'var(--error-red)' }}>{lightbox.error}</div>}
+                      <div>Click outside or press ESC to close</div>
+                    </div>
                   </>
                 )}
               </Modal.Body>

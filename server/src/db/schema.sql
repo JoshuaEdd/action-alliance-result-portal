@@ -198,9 +198,15 @@ CREATE TABLE IF NOT EXISTS submission_photos (
   id              UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
   submission_id   UUID NOT NULL REFERENCES submissions(id) ON DELETE CASCADE,
   photo_type      TEXT NOT NULL CHECK (photo_type IN ('agent_tag', 'result_sheet', 'agent_passport')),
-  storage_path    TEXT NOT NULL, -- non-executable, access-restricted location (SEC-9)
+  storage_path    TEXT, -- non-executable, access-restricted location (SEC-9)
   mime_type       TEXT NOT NULL,
   size_bytes      INTEGER NOT NULL,
+  captured_at     TIMESTAMPTZ,
+  -- Per-photo GPS fix and its human-readable place, derived server-side.
+  capture_lat     DOUBLE PRECISION,
+  capture_lng     DOUBLE PRECISION,
+  gps_accuracy    DOUBLE PRECISION,
+  capture_place   TEXT,
   created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
   UNIQUE (submission_id, photo_type)
 );
@@ -210,6 +216,38 @@ CREATE TABLE IF NOT EXISTS submission_photos (
 -- potentially hours later via the offline queue). Idempotent for DBs that
 -- already have the column from a fresh schema run.
 ALTER TABLE submission_photos ADD COLUMN IF NOT EXISTS captured_at TIMESTAMPTZ;
+ALTER TABLE submission_photos ADD COLUMN IF NOT EXISTS capture_lat DOUBLE PRECISION;
+ALTER TABLE submission_photos ADD COLUMN IF NOT EXISTS capture_lng DOUBLE PRECISION;
+ALTER TABLE submission_photos ADD COLUMN IF NOT EXISTS gps_accuracy DOUBLE PRECISION;
+ALTER TABLE submission_photos ADD COLUMN IF NOT EXISTS capture_place TEXT;
+-- Structured reverse-geocoded address components for this photo, resolved
+-- server-side from its own GPS fix. capture_place holds the full readable
+-- address (location_address); these columns hold its parts.
+ALTER TABLE submission_photos ADD COLUMN IF NOT EXISTS location_country TEXT;
+ALTER TABLE submission_photos ADD COLUMN IF NOT EXISTS location_region TEXT;
+ALTER TABLE submission_photos ADD COLUMN IF NOT EXISTS location_city TEXT;
+ALTER TABLE submission_photos ADD COLUMN IF NOT EXISTS location_district TEXT;
+ALTER TABLE submission_photos ADD COLUMN IF NOT EXISTS location_street TEXT;
+ALTER TABLE submission_photos ADD COLUMN IF NOT EXISTS location_building TEXT;
+-- Device/browser details supplied by the client at capture time.
+ALTER TABLE submission_photos ADD COLUMN IF NOT EXISTS device_info JSONB;
+-- Image processing results (derived server-side from the uploaded bytes).
+ALTER TABLE submission_photos ADD COLUMN IF NOT EXISTS image_width INTEGER;
+ALTER TABLE submission_photos ADD COLUMN IF NOT EXISTS image_height INTEGER;
+ALTER TABLE submission_photos ADD COLUMN IF NOT EXISTS orientation INTEGER;
+-- EXIF fields read from the uploaded image itself. NULL when the image has no
+-- EXIF data (browser canvas exports strip it) — never fabricated.
+ALTER TABLE submission_photos ADD COLUMN IF NOT EXISTS camera_make TEXT;
+ALTER TABLE submission_photos ADD COLUMN IF NOT EXISTS camera_model TEXT;
+ALTER TABLE submission_photos ADD COLUMN IF NOT EXISTS exif_captured_at TIMESTAMPTZ;
+ALTER TABLE submission_photos ADD COLUMN IF NOT EXISTS exif_lat DOUBLE PRECISION;
+ALTER TABLE submission_photos ADD COLUMN IF NOT EXISTS exif_lng DOUBLE PRECISION;
+ALTER TABLE submission_photos ADD COLUMN IF NOT EXISTS metadata_source TEXT;
+-- Editing/modification detection: is_modified is true when server byte
+-- analysis or the capture report shows cropping, editing or modification.
+-- modification_details holds the per-operation flags and evidence.
+ALTER TABLE submission_photos ADD COLUMN IF NOT EXISTS is_modified BOOLEAN;
+ALTER TABLE submission_photos ADD COLUMN IF NOT EXISTS modification_details JSONB;
 
 -- Migration: photo bytes now live IN the database (data BYTEA). Render's
 -- ephemeral disk wiped ./uploads on every deploy/restart, so uploaded
@@ -339,8 +377,53 @@ CREATE TABLE IF NOT EXISTS correction_photos (
   mime_type              TEXT NOT NULL,
   size_bytes             INTEGER NOT NULL,
   captured_at            TIMESTAMPTZ,
+  capture_lat            DOUBLE PRECISION,
+  capture_lng            DOUBLE PRECISION,
+  gps_accuracy           DOUBLE PRECISION,
+  capture_place          TEXT,
+  location_country       TEXT,
+  location_region        TEXT,
+  location_city          TEXT,
+  location_district      TEXT,
+  location_street        TEXT,
+  location_building      TEXT,
+  device_info            JSONB,
+  image_width            INTEGER,
+  image_height           INTEGER,
+  orientation            INTEGER,
+  camera_make            TEXT,
+  camera_model           TEXT,
+  exif_captured_at       TIMESTAMPTZ,
+  exif_lat               DOUBLE PRECISION,
+  exif_lng               DOUBLE PRECISION,
+  metadata_source        TEXT,
+  is_modified            BOOLEAN,
+  modification_details   JSONB,
   created_at             TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+ALTER TABLE correction_photos ADD COLUMN IF NOT EXISTS capture_lat DOUBLE PRECISION;
+ALTER TABLE correction_photos ADD COLUMN IF NOT EXISTS capture_lng DOUBLE PRECISION;
+ALTER TABLE correction_photos ADD COLUMN IF NOT EXISTS gps_accuracy DOUBLE PRECISION;
+ALTER TABLE correction_photos ADD COLUMN IF NOT EXISTS capture_place TEXT;
+ALTER TABLE correction_photos ADD COLUMN IF NOT EXISTS location_country TEXT;
+ALTER TABLE correction_photos ADD COLUMN IF NOT EXISTS location_region TEXT;
+ALTER TABLE correction_photos ADD COLUMN IF NOT EXISTS location_city TEXT;
+ALTER TABLE correction_photos ADD COLUMN IF NOT EXISTS location_district TEXT;
+ALTER TABLE correction_photos ADD COLUMN IF NOT EXISTS location_street TEXT;
+ALTER TABLE correction_photos ADD COLUMN IF NOT EXISTS location_building TEXT;
+ALTER TABLE correction_photos ADD COLUMN IF NOT EXISTS device_info JSONB;
+ALTER TABLE correction_photos ADD COLUMN IF NOT EXISTS image_width INTEGER;
+ALTER TABLE correction_photos ADD COLUMN IF NOT EXISTS image_height INTEGER;
+ALTER TABLE correction_photos ADD COLUMN IF NOT EXISTS orientation INTEGER;
+ALTER TABLE correction_photos ADD COLUMN IF NOT EXISTS camera_make TEXT;
+ALTER TABLE correction_photos ADD COLUMN IF NOT EXISTS camera_model TEXT;
+ALTER TABLE correction_photos ADD COLUMN IF NOT EXISTS exif_captured_at TIMESTAMPTZ;
+ALTER TABLE correction_photos ADD COLUMN IF NOT EXISTS exif_lat DOUBLE PRECISION;
+ALTER TABLE correction_photos ADD COLUMN IF NOT EXISTS exif_lng DOUBLE PRECISION;
+ALTER TABLE correction_photos ADD COLUMN IF NOT EXISTS metadata_source TEXT;
+ALTER TABLE correction_photos ADD COLUMN IF NOT EXISTS is_modified BOOLEAN;
+ALTER TABLE correction_photos ADD COLUMN IF NOT EXISTS modification_details JSONB;
 
 -- Superseding-record model (SEC-3 immutability + SEC-4 apply-on-approval):
 --   * submissions.superseded_by: set on the ORIGINAL row when an approved
