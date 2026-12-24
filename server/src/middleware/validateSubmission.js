@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { sanitizeModificationReport } from '../utils/imageMetadata.js';
 
 const nigerianPhone = /^(\+234|0)[789][01]\d{8}$/;
 
@@ -63,10 +64,31 @@ const partyVotesField = z.string().transform((val, ctx) => parsePartyVotesPayloa
 // messages below — parsePartyVotesPayload issues them itself either way.
 const flexiblePartyVotesField = z.unknown().transform((val, ctx) => parsePartyVotesPayload(val, ctx));
 
-// photoTimestamps arrives as a JSON string mapping photo field name → ISO
-// datetime of the actual shutter press. Optional (older clients don't send
-// it); unknown keys and unparseable values are dropped, never rejected —
-// this is audit enrichment, not a gate.
+// photoTimestamps arrives as a JSON string mapping photo field name → the
+// metadata captured at shutter press. Older clients send only an ISO datetime
+// string; newer clients send { capturedAt, lat, lng, accuracy }. Optional
+// (older clients don't send it); unknown keys and unparseable values are
+// dropped, never rejected — this is audit enrichment, not a gate.
+const finiteOrNull = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+
+// Device/browser info is descriptive only. Keep a small, flat object of
+// primitives; drop anything else so the payload can't bloat or inject data.
+const sanitizeDeviceInfo = (raw) => {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const out = {};
+  let kept = 0;
+  for (const key of ['userAgent', 'platform', 'language', 'screen', 'viewport', 'deviceMemoryGb', 'hardwareConcurrency', 'touchPoints', 'online']) {
+    const v = raw[key];
+    if (v == null) continue;
+    if (typeof v === 'string') out[key] = v.slice(0, 300);
+    else if (typeof v === 'number' && Number.isFinite(v)) out[key] = v;
+    else if (typeof v === 'boolean') out[key] = v;
+    else continue;
+    kept++;
+  }
+  return kept ? out : null;
+};
+
 const photoTimestampsField = z.string().optional().transform((val, ctx) => {
   if (!val) return {};
   let parsed;
@@ -77,10 +99,18 @@ const photoTimestampsField = z.string().optional().transform((val, ctx) => {
     return z.NEVER;
   }
   const out = {};
-  for (const [key, iso] of Object.entries(parsed)) {
-    if (typeof iso === 'string' && !Number.isNaN(Date.parse(iso))) {
-      out[key] = new Date(iso);
-    }
+  for (const [key, raw] of Object.entries(parsed)) {
+    const meta = typeof raw === 'string' ? { capturedAt: raw } : raw;
+    if (!meta || typeof meta !== 'object') continue;
+    if (typeof meta.capturedAt !== 'string' || Number.isNaN(Date.parse(meta.capturedAt))) continue;
+    out[key] = {
+      capturedAt: new Date(meta.capturedAt),
+      lat: finiteOrNull(meta.lat),
+      lng: finiteOrNull(meta.lng),
+      accuracy: finiteOrNull(meta.accuracy),
+      deviceInfo: sanitizeDeviceInfo(meta.deviceInfo),
+      modification: sanitizeModificationReport(meta.modification),
+    };
   }
   return out;
 });
@@ -154,6 +184,15 @@ export const correctionProposalSchema = z
     // original submission's capture coordinates, which are never overwritten.
     requestLat: z.coerce.number().optional(),
     requestLng: z.coerce.number().optional(),
+    // Per-photo metadata for the optional evidence photo (shutter time + GPS).
+    evidenceCapturedAt: z.string().datetime().optional(),
+    evidenceLat: z.coerce.number().optional(),
+    evidenceLng: z.coerce.number().optional(),
+    evidenceAccuracy: z.coerce.number().optional(),
+    // JSON string of device/browser details for the evidence photo.
+    evidenceDeviceInfo: z.string().optional(),
+    // JSON string describing capture source / client-reported processing.
+    evidenceModification: z.string().optional(),
   })
   // total valid votes and total votes are derived exactly as on submission.
   .transform((d) => ({
@@ -177,6 +216,26 @@ export function validateCorrectionProposal(req, res, next) {
   }
   req.correction = result.data;
   next();
+}
+
+export function parseDeviceInfo(raw) {
+  if (!raw) return null;
+  try {
+    const obj = typeof raw === 'string' ? JSON.parse(raw) : raw;
+    return sanitizeDeviceInfo(obj);
+  } catch {
+    return null;
+  }
+}
+
+export function parseModificationReport(raw) {
+  if (!raw) return null;
+  try {
+    const obj = typeof raw === 'string' ? JSON.parse(raw) : raw;
+    return sanitizeModificationReport(obj);
+  } catch {
+    return null;
+  }
 }
 
 // SEC-7: flag (not reject) submissions captured outside the PU's registered radius

@@ -228,7 +228,11 @@ export default function CameraCapture({ label, onCapture, captured, confirmed = 
         setActive(false);
         setStream(null);
         setVideoReady(false);
-        onCapture(blob, previewDataUrl, capturedAt.toISOString());
+        // Record the source camera frame dimensions (no crop; the canvas
+        // copies the full frame at the same size).
+        onCapture(blob, previewDataUrl, capturedAt.toISOString(), {
+          originalDimensions: `${video.videoWidth}x${video.videoHeight}`,
+        });
       },
       'image/jpeg',
       0.85

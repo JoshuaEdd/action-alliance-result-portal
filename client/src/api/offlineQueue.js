@@ -31,7 +31,7 @@ function openDb() {
 
 // Append one capture event. Fire-and-forget friendly: never throws to the
 // caller — a logging failure must not interrupt the capture flow.
-export async function logCapture({ slot, capturedAt, lat, lng, accuracy }) {
+export async function logCapture({ slot, capturedAt, lat, lng, accuracy, deviceInfo, modification }) {
   try {
     const db = await openDb();
     const record = {
@@ -41,6 +41,8 @@ export async function logCapture({ slot, capturedAt, lat, lng, accuracy }) {
       lat,
       lng,
       accuracy,
+      deviceInfo: deviceInfo || null,
+      modification: modification || null,
       loggedAt: new Date().toISOString(),
     };
     await new Promise((resolve, reject) => {

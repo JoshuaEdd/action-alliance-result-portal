@@ -4,6 +4,7 @@ import { useAuth } from '../../context/AuthContext';
 import { api } from '../../api/client';
 import AgentHeader from '../components/AgentHeader';
 import { sanitizeVotes } from '../utils/results';
+import { getDeviceInfo } from '../utils/deviceInfo';
 
 // SEC-4 correction request page. This is NOT an "edit result" screen — the
 // original submission stays untouched and read-only. The agent may only
@@ -70,6 +71,9 @@ export default function CorrectionRequestPage() {
   const [reason, setReason] = useState('');
   const [evidence, setEvidence] = useState(null);
   const [evidenceUrl, setEvidenceUrl] = useState(null);
+  // Per-photo metadata for the evidence photo: shutter/selection time plus
+  // the location fix held when the photo was added.
+  const [evidenceMeta, setEvidenceMeta] = useState(null);
 
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState(null);
@@ -102,6 +106,7 @@ export default function CorrectionRequestPage() {
         setRequestLocation({
           requestLat: pos.coords.latitude,
           requestLng: pos.coords.longitude,
+          accuracy: pos.coords.accuracy ?? null,
         }),
       () => {},
       { enableHighAccuracy: true, timeout: 10000, maximumAge: 30000 }
@@ -286,7 +291,25 @@ export default function CorrectionRequestPage() {
       form.append('reason', reason.trim());
       if (requestLocation?.requestLat != null) form.append('requestLat', String(requestLocation.requestLat));
       if (requestLocation?.requestLng != null) form.append('requestLng', String(requestLocation.requestLng));
-      if (evidence) form.append('evidencePhoto', evidence, 'correction-evidence.jpg');
+      if (evidence) {
+        form.append('evidencePhoto', evidence, 'correction-evidence.jpg');
+        if (evidenceMeta?.capturedAt) form.append('evidenceCapturedAt', evidenceMeta.capturedAt);
+        if (evidenceMeta?.lat != null) form.append('evidenceLat', String(evidenceMeta.lat));
+        if (evidenceMeta?.lng != null) form.append('evidenceLng', String(evidenceMeta.lng));
+        if (evidenceMeta?.accuracy != null) form.append('evidenceAccuracy', String(evidenceMeta.accuracy));
+        if (evidenceMeta?.deviceInfo) form.append('evidenceDeviceInfo', JSON.stringify(evidenceMeta.deviceInfo));
+        // Source, original file format and file modification time; the server
+        // inspects the uploaded bytes itself for edit/crop evidence.
+        form.append(
+          'evidenceModification',
+          JSON.stringify({
+            source: 'file_upload',
+            processed: false,
+            ...(evidenceMeta?.fileType ? { originalFormat: evidenceMeta.fileType } : {}),
+            ...(evidenceMeta?.fileLastModified ? { modifiedAt: evidenceMeta.fileLastModified } : {}),
+          })
+        );
+      }
       const result = await api.requestCorrection(token, submission.id, form);
       setCreated(result);
     } catch (err) {
@@ -408,13 +431,32 @@ export default function CorrectionRequestPage() {
         {evidenceUrl ? (
           <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 8 }}>
             <img src={evidenceUrl} alt="Correction evidence preview" style={{ width: 96, height: 96, objectFit: 'cover', borderRadius: 12 }} />
-            <button className="btn btn-secondary" style={{ minHeight: 32, padding: '0 12px', fontSize: 12 }} onClick={() => setEvidence(null)}>Remove</button>
+            <button className="btn btn-secondary" style={{ minHeight: 32, padding: '0 12px', fontSize: 12 }} onClick={() => { setEvidence(null); setEvidenceMeta(null); }}>Remove</button>
           </div>
         ) : (
           <input
             type="file"
             accept="image/jpeg,image/png,image/webp"
-            onChange={(e) => setEvidence(e.target.files?.[0] || null)}
+            onChange={(e) => {
+              const file = e.target.files?.[0] || null;
+              setEvidence(file);
+              setEvidenceMeta(
+                file
+                  ? {
+                      capturedAt: new Date().toISOString(),
+                      lat: requestLocation?.requestLat ?? null,
+                      lng: requestLocation?.requestLng ?? null,
+                      accuracy: requestLocation?.accuracy ?? null,
+                      deviceInfo: getDeviceInfo(),
+                      fileType: file.type || null,
+                      fileLastModified:
+                        file.lastModified && !Number.isNaN(file.lastModified)
+                          ? new Date(file.lastModified).toISOString()
+                          : null,
+                    }
+                  : null
+              );
+            }}
             aria-label="Add supporting evidence"
             style={{ display: 'block', marginBottom: 8 }}
           />

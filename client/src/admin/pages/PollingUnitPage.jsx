@@ -6,6 +6,8 @@ import { api } from '../../api/client';
 import Layout from '../components/Layout';
 import Breadcrumbs from '../components/Breadcrumbs';
 import PartyResultsPanel from '../components/PartyResultsPanel';
+import PhotoMetaDetails from '../components/PhotoMetaDetails';
+import { downloadPhoto, modificationSummary, photoFileBase } from '../utils/photoActions';
 
 const PHOTO_LABELS = {
   agent_tag: 'Agent tag',
@@ -44,7 +46,27 @@ function PhotoTile({ label, token, photo, onOpen }) {
   }, [token, photo]);
 
   return (
-    <button type="button" className="ph" onClick={() => onOpen?.({ label, url, capturedAt: photo.captured_at })} disabled={!loaded || !!error} aria-label={`Enlarge ${label}`} aria-busy={!!photo && !loaded && !error} title={photo ? 'Click to view full size' : undefined}>
+    <button
+      type="button"
+      className="ph"
+      onClick={() =>
+        onOpen?.({
+          label,
+          url,
+          capturedAt: photo?.captured_at,
+          place: photo?.capture_place,
+          lat: photo?.capture_lat,
+          lng: photo?.capture_lng,
+          accuracy: photo?.gps_accuracy,
+          photoType: photo?.photo_type,
+          photo,
+        })
+      }
+      disabled={!loaded || !!error}
+      aria-label={`Enlarge ${label}`}
+      aria-busy={!!photo && !loaded && !error}
+      title={photo ? 'Click to view full size' : undefined}
+    >
       {photo ? (
         error ? (
           <span role="status">{label}{'\n'}Unable to load photo</span>
@@ -79,6 +101,21 @@ export default function PollingUnitPage() {
   }, [token, id]);
 
   useEffect(() => { load(); }, [load]);
+
+  const handleDownload = async (format) => {
+    if (!lightbox?.photo?.id) return;
+    try {
+      await downloadPhoto({
+        token,
+        photoId: lightbox.photo.id,
+        kind: 'submission',
+        format,
+        filenameBase: photoFileBase(pu?.reference_number, lightbox.photoType || lightbox.label),
+      });
+    } catch (err) {
+      setLightbox((l) => (l ? { ...l, error: err.message || 'Could not download photo' } : l));
+    }
+  };
 
   const handleExportPdf = async () => {
     setExportingPdf(true);
@@ -178,6 +215,18 @@ export default function PollingUnitPage() {
                     {photo?.captured_at && (
                       <span className="ph-caption-time">{new Date(photo.captured_at).toLocaleString()}</span>
                     )}
+                    {photo?.capture_place && (
+                      <span className="ph-caption-place">{photo.capture_place}</span>
+                    )}
+                    {photo?.capture_lat != null && photo?.capture_lng != null && (
+                      <span className="ph-caption-place">
+                        {Number(photo.capture_lat).toFixed(5)}, {Number(photo.capture_lng).toFixed(5)}
+                        {photo.gps_accuracy != null ? ` · ±${Math.round(photo.gps_accuracy)}m` : ''}
+                      </span>
+                    )}
+                    {modificationSummary(photo) && (
+                      <span className="ph-caption-place">{modificationSummary(photo)}</span>
+                    )}
                   </div>
                 </div>
               );
@@ -205,9 +254,17 @@ export default function PollingUnitPage() {
                     <img className="lightbox-img" src={lightbox.url} alt={lightbox.label} />
                     <div className="lightbox-meta">
                       <div>{lightbox.label} — {pu.pu_name} — PU {pu.pu_number} — {pu.reference_number}</div>
-                      {lightbox.capturedAt && <div>{new Date(lightbox.capturedAt).toLocaleString()}</div>}
-                      {pu.capture_place && <div>{pu.capture_place}</div>}
-                      {pu.capture_lat != null && pu.capture_lng != null && <div>Capture coordinates: {pu.capture_lat}, {pu.capture_lng}</div>}
+                                            <PhotoMetaDetails
+                        photo={lightbox.photo}
+                        fallbackPlace={pu.capture_place}
+                        fallbackLat={pu.capture_lat}
+                        fallbackLng={pu.capture_lng}
+                      />
+                      <div style={{ display: 'flex', gap: 8, marginTop: 8, flexWrap: 'wrap' }}>
+                        <button type="button" className="btn btn-secondary" style={{ minHeight: 32, padding: '0 12px', fontSize: 12 }} onClick={() => handleDownload('jpeg')}>Download JPEG</button>
+                        <button type="button" className="btn btn-secondary" style={{ minHeight: 32, padding: '0 12px', fontSize: 12 }} onClick={() => handleDownload('png')}>Download PNG</button>
+                      </div>
+                      {lightbox.error && <div style={{ color: 'var(--error-red)' }}>{lightbox.error}</div>}
                       <div>Click outside or press ESC to close</div>
                     </div>
                   </>

@@ -35,6 +35,20 @@ async function request(path, { method = 'GET', body, token, isForm = false } = {
   return data;
 }
 
+async function downloadBinary(path, token) {
+  const res = await fetch(`${BASE_URL}${path}`, {
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+  });
+  if (res.status === 401 && token) handleUnauthorized();
+  if (!res.ok) {
+    const data = await res.json().catch(() => ({}));
+    throw new Error(data.error || 'Download failed');
+  }
+  const disposition = res.headers.get('content-disposition') || '';
+  const match = disposition.match(/filename="([^"]+)"/);
+  return { blob: await res.blob(), filename: match ? match[1] : null };
+}
+
 export const api = {
   // --- shared auth ---
   // Agent registration: creates the pending account and sends a verification
@@ -105,6 +119,12 @@ export const api = {
     const blob = await res.blob();
     return URL.createObjectURL(blob);
   },
+
+  // Authenticated photo downloads (JPEG or PNG) from the server.
+  downloadPhoto: (token, photoId, format) =>
+    downloadBinary(`/admin/photos/${photoId}/download?format=${encodeURIComponent(format)}`, token),
+  downloadCorrectionPhoto: (token, photoId, format) =>
+    downloadBinary(`/admin/correction-photos/${photoId}/download?format=${encodeURIComponent(format)}`, token),
 
   // --- admin: exports ---
   exportCsv: (token, level, id) =>

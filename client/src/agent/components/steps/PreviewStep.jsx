@@ -102,7 +102,11 @@ export default function PreviewStep() {
                 <div className="preview-photo-meta">
                   <span className="preview-photo-label">{s.label}</span>
                   <span className="capture-time">
-                    {photoMeta[s.key] ? fmt(photoMeta[s.key]) : 'No timestamp'}
+                    {photoMeta[s.key] ? fmt(photoMeta[s.key].capturedAt) : 'No timestamp'}
+                    {photoMeta[s.key]?.place ? ` · ${photoMeta[s.key].place}` : ''}
+                    {photoMeta[s.key]?.lat != null && photoMeta[s.key]?.lng != null
+                      ? ` · ${photoMeta[s.key].lat.toFixed(5)}, ${photoMeta[s.key].lng.toFixed(5)}`
+                      : ''}
                   </span>
                 </div>
               </div>

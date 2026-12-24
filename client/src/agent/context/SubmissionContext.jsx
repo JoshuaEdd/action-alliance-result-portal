@@ -72,9 +72,10 @@ export function SubmissionProvider({ children }) {
   // Per-slot acceptance flag: { key: true } once the agent taps "Use Photo"
   // on the review of that shot.
   const [photoConfirmed, setPhotoConfirmed] = useState({});
-  // Exact wall-clock ISO time of each shutter press, keyed like photos.
-  // Travels with the submission so the server can store per-photo capture
-  // times even when everything arrives hours later via the offline queue.
+  // Per-photo metadata captured at each shutter press, keyed like photos:
+  // { capturedAt, lat, lng, accuracy, place }. Travels with the submission so
+  // the server can store per-photo metadata even when everything arrives
+  // hours later via the offline queue.
   const [photoMeta, setPhotoMeta] = useState({});
   const [gps, setGps] = useState(null); // { lat, lng, capturedAt, accuracy, placeName }
   const [gpsLoading, setGpsLoading] = useState(false);

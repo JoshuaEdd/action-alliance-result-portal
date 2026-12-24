@@ -6,10 +6,17 @@ import {
   validateSubmission,
   validateCorrectionProposal,
   isOutsideRadius,
+  parseDeviceInfo,
+  parseModificationReport,
 } from '../middleware/validateSubmission.js';
 import { upload, scanFile } from '../middleware/upload.js';
 import { requireAgentPortalActive } from '../middleware/portal.js';
-import { reverseGeocodePlace } from '../utils/placeName.js';
+import { reverseGeocodePlace, reverseGeocodeDetails } from '../utils/placeName.js';
+import {
+  extractImageMetadata,
+  metadataSource,
+  analyzePhotoModification,
+} from '../utils/imageMetadata.js';
 import { resultsDiffer, votesToMap } from '../utils/corrections.js';
 
 const router = express.Router();
@@ -124,32 +131,86 @@ router.post(
         resultSheetPhoto: 'result_sheet',
         agentPassportPhoto: 'agent_passport',
       };
+      const fallbackDevice = req.headers['user-agent']
+        ? { userAgent: String(req.headers['user-agent']).slice(0, 300) }
+        : null;
       for (const [field, photoType] of Object.entries(photoMap)) {
         const file = files[field][0];
-        // Per-photo shutter time from the client (falls back to the GPS-fix
-        // time, then to server receive time). created_at stays as the
-        // server-side receipt time — the two can differ by hours when a
+        // Per-photo metadata captured at shutter press: time, GPS fix,
+        // accuracy, device info. Falls back to the submission-level capture
+        // fix and time for older clients. created_at stays as the server-side
+        // receipt time (uploaded_at) — the two can differ by hours when a
         // submission was queued offline.
-        // d.capturedAt arrives as a datetime STRING while a per-photo
-        // timestamp is already a Date — coercing both to a real Date here
-        // keeps the .toISOString() log below (and the column write) from
-        // ever throwing a TypeError on a missing timestamp.
-        const rawCapture = d.photoTimestamps?.[field] || d.capturedAt;
+        const meta = d.photoTimestamps?.[field];
+        const rawCapture = meta?.capturedAt || d.capturedAt;
         const capturedAt =
           rawCapture instanceof Date
             ? rawCapture
             : typeof rawCapture === 'string' && !Number.isNaN(Date.parse(rawCapture))
               ? new Date(rawCapture)
-              : new Date();
+              : null;
+        const photoLat = meta?.lat ?? d.captureLat;
+        const photoLng = meta?.lng ?? d.captureLng;
+        const photoAccuracy = meta?.accuracy ?? null;
+        const deviceInfo = meta?.deviceInfo || fallbackDevice;
+        // Human-readable address and its parts are derived from the photo's
+        // own GPS fix, never trusted from the client. Geocoder failure leaves
+        // them NULL and never blocks the upload.
+        const geo =
+          photoLat != null && photoLng != null
+            ? await reverseGeocodeDetails(photoLat, photoLng)
+            : null;
+        const img = extractImageMetadata(file.buffer);
+        const modification = analyzePhotoModification({
+          image: img,
+          clientReport: meta?.modification,
+        });
+        const source = metadataSource({ clientMeta: !!meta, exif: img });
         console.log(
           `[submission] photo received ref=${referenceNumber} type=${photoType} ` +
-          `captured_at=${capturedAt.toISOString()} received_at=${new Date().toISOString()} ` +
-          `bytes=${file.size}`
+          `captured_at=${capturedAt ? capturedAt.toISOString() : 'unknown'} received_at=${new Date().toISOString()} ` +
+          `bytes=${file.size} place=${geo?.address || 'unavailable'}`
         );
         await client.query(
-          `INSERT INTO submission_photos (submission_id, photo_type, data, mime_type, size_bytes, captured_at)
-           VALUES ($1, $2, $3, $4, $5, $6)`,
-          [submission.id, photoType, file.buffer, file.mimetype, file.size, capturedAt]
+          `INSERT INTO submission_photos
+             (submission_id, photo_type, data, mime_type, size_bytes, captured_at,
+              capture_lat, capture_lng, gps_accuracy, capture_place,
+              location_country, location_region, location_city, location_district,
+              location_street, location_building, device_info,
+              image_width, image_height, orientation,
+              camera_make, camera_model, exif_captured_at, exif_lat, exif_lng,
+              metadata_source, is_modified, modification_details)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28)`,
+          [
+            submission.id,
+            photoType,
+            file.buffer,
+            file.mimetype,
+            file.size,
+            capturedAt,
+            photoLat,
+            photoLng,
+            photoAccuracy,
+            geo?.address ?? null,
+            geo?.country ?? null,
+            geo?.region ?? null,
+            geo?.city ?? null,
+            geo?.district ?? null,
+            geo?.street ?? null,
+            geo?.building ?? null,
+            deviceInfo ? JSON.stringify(deviceInfo) : null,
+            img.width ?? null,
+            img.height ?? null,
+            img.orientation ?? null,
+            img.camera_make ?? null,
+            img.camera_model ?? null,
+            img.exif_captured_at ?? null,
+            img.exif_lat ?? null,
+            img.exif_lng ?? null,
+            source,
+            modification.is_modified,
+            JSON.stringify(modification.details),
+          ]
         );
       }
 
@@ -434,10 +495,77 @@ router.post(
           await client.query('ROLLBACK');
           return res.status(422).json({ error: 'The evidence file failed the security scan' });
         }
+        // Per-photo metadata for the evidence photo: client capture time (NULL
+        // when absent — never replaced with server receive time), its own GPS
+        // fix with the request location as fallback, and device info.
+        const evidenceCapturedAt =
+          d.evidenceCapturedAt && !Number.isNaN(Date.parse(d.evidenceCapturedAt))
+            ? new Date(d.evidenceCapturedAt)
+            : null;
+        const evidenceLat = d.evidenceLat ?? d.requestLat ?? null;
+        const evidenceLng = d.evidenceLng ?? d.requestLng ?? null;
+        const evidenceAccuracy = d.evidenceAccuracy ?? null;
+        const evidenceDevice = parseDeviceInfo(d.evidenceDeviceInfo);
+        const evidenceFallbackDevice = req.headers['user-agent']
+          ? { userAgent: String(req.headers['user-agent']).slice(0, 300) }
+          : null;
+        // Resolve the evidence photo's own coordinates when present. If the
+        // geocoder fails, keep the coordinates and leave the address NULL; a
+        // later resolution is never guessed.
+        const evidenceGeo =
+          evidenceLat != null && evidenceLng != null
+            ? await reverseGeocodeDetails(evidenceLat, evidenceLng)
+            : null;
+        const evidenceImg = extractImageMetadata(file.buffer);
+        const evidenceModification = analyzePhotoModification({
+          image: evidenceImg,
+          clientReport: parseModificationReport(d.evidenceModification),
+        });
+        const evidenceSource = metadataSource({
+          clientMeta: !!(d.evidenceCapturedAt || d.evidenceLat != null),
+          exif: evidenceImg,
+        });
         await client.query(
-          `INSERT INTO correction_photos (correction_request_id, data, mime_type, size_bytes, captured_at)
-           VALUES ($1, $2, $3, $4, $5)`,
-          [inserted.rows[0].id, file.buffer, file.mimetype, file.size, new Date()]
+          `INSERT INTO correction_photos
+             (correction_request_id, data, mime_type, size_bytes, captured_at,
+              capture_lat, capture_lng, gps_accuracy, capture_place,
+              location_country, location_region, location_city, location_district,
+              location_street, location_building, device_info,
+              image_width, image_height, orientation,
+              camera_make, camera_model, exif_captured_at, exif_lat, exif_lng,
+              metadata_source, is_modified, modification_details)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28)`,
+          [
+            inserted.rows[0].id,
+            file.buffer,
+            file.mimetype,
+            file.size,
+            evidenceCapturedAt,
+            evidenceLat,
+            evidenceLng,
+            evidenceAccuracy,
+            evidenceGeo?.address ?? null,
+            evidenceGeo?.country ?? null,
+            evidenceGeo?.region ?? null,
+            evidenceGeo?.city ?? null,
+            evidenceGeo?.district ?? null,
+            evidenceGeo?.street ?? null,
+            evidenceGeo?.building ?? null,
+            evidenceDevice || evidenceFallbackDevice
+              ? JSON.stringify(evidenceDevice || evidenceFallbackDevice)
+              : null,
+            evidenceImg.width ?? null,
+            evidenceImg.height ?? null,
+            evidenceImg.orientation ?? null,
+            evidenceImg.camera_make ?? null,
+            evidenceImg.camera_model ?? null,
+            evidenceImg.exif_captured_at ?? null,
+            evidenceImg.exif_lat ?? null,
+            evidenceImg.exif_lng ?? null,
+            evidenceSource,
+            evidenceModification.is_modified,
+            JSON.stringify(evidenceModification.details),
+          ]
         );
       }
 

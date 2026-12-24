@@ -561,3 +561,9 @@ table.data-table td.numeric { font-family: var(--font-mono); text-align: right; 
   font-size: 11px;
   color: var(--ink-soft);
 }
+.ph-caption-place {
+  font-size: 11px;
+  color: var(--ink-soft);
+  text-align: center;
+  overflow-wrap: anywhere;
+}

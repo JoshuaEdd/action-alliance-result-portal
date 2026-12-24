@@ -9,6 +9,15 @@ import { requireAuth, requireRole } from '../middleware/auth.js';
 import { audit, logAction } from '../middleware/audit.js';
 import { isAgentPortalActive, setAgentPortalActive } from '../middleware/portal.js';
 import { canTransitionCorrectionStatus, votesToMap } from '../utils/corrections.js';
+import {
+  normaliseDownloadFormat,
+  mimeForFormat,
+  convertForDownload,
+  downloadCacheKey,
+  getCachedDownload,
+  cacheDownload,
+  downloadFilename,
+} from '../utils/photoDownload.js';
 
 const router = express.Router();
 const requireAdmin = requireRole('limited_admin', 'verifying_admin', 'chief_admin');
@@ -197,7 +206,15 @@ router.get('/polling-units/:id', audit('view_pu_detail'), async (req, res) => {
 
   const photos = rows[0].id
     ? (await pool.query(
-        `SELECT id, photo_type, storage_path, mime_type, captured_at FROM submission_photos WHERE submission_id = $1`,
+        `SELECT id, photo_type, storage_path, mime_type, captured_at,
+                capture_lat, capture_lng, gps_accuracy, capture_place,
+                location_country, location_region, location_city, location_district,
+                location_street, location_building, device_info,
+                image_width, image_height, orientation,
+                camera_make, camera_model, exif_captured_at, exif_lat, exif_lng,
+                metadata_source, is_modified, modification_details,
+                created_at AS uploaded_at
+         FROM submission_photos WHERE submission_id = $1`,
         [rows[0].id]
       )).rows.map((p) => ({ ...p, url: `/api/admin/photos/${p.id}` }))
     : [];
@@ -232,6 +249,106 @@ router.get('/photos/:photoId', audit('view_photo'), async (req, res) => {
   const filePath = path.resolve(photo.storage_path);
   if (!fs.existsSync(filePath)) return res.status(404).json({ error: 'Photo file is missing' });
   res.sendFile(filePath);
+});
+
+// ── SEC-9 — download a stored photo as JPEG or PNG (authenticated admins
+// only). Same access rules as photo viewing; the stored image is never
+// changed. Matching formats return the original bytes; other formats are
+// converted server-side, with converted output cached in memory.
+async function sendPhotoDownload({ req, res, table, id, photoTypeFallback }) {
+  const format = normaliseDownloadFormat(req.query.format ?? 'jpeg');
+  if (!format) {
+    return res.status(400).json({ error: 'format must be jpeg or png' });
+  }
+  try {
+    const { rows } =
+      table === 'submission_photos'
+        ? await pool.query(
+            `SELECT sp.data, sp.storage_path, sp.mime_type, sp.photo_type,
+                    sp.captured_at, s.reference_number
+             FROM submission_photos sp
+             JOIN submissions s ON s.id = sp.submission_id
+             WHERE sp.id = $1`,
+            [id]
+          )
+        : await pool.query(
+            `SELECT cp.data, cp.storage_path, cp.mime_type,
+                    cp.captured_at, s.reference_number
+             FROM correction_photos cp
+             JOIN correction_requests cr ON cr.id = cp.correction_request_id
+             JOIN submissions s ON s.id = cr.submission_id
+             WHERE cp.id = $1`,
+            [id]
+          );
+    const row = rows[0];
+    if (!row) return res.status(404).json({ error: 'Photo not found' });
+
+    let source;
+    if (row.data) {
+      source = row.data;
+    } else if (row.storage_path) {
+      const filePath = path.resolve(row.storage_path);
+      if (!fs.existsSync(filePath)) {
+        return res.status(404).json({ error: 'Photo file is missing' });
+      }
+      source = await fs.promises.readFile(filePath);
+    } else {
+      return res.status(404).json({ error: 'Photo file is missing' });
+    }
+
+    const targetMime = mimeForFormat(format);
+    let output;
+    if (row.mime_type === targetMime) {
+      // Requested format already matches stored format — return original bytes.
+      output = source;
+    } else {
+      const cacheKey = downloadCacheKey({
+        table,
+        id,
+        format,
+        sourceLength: source.length,
+      });
+      output = getCachedDownload(cacheKey);
+      if (!output) {
+        output = await convertForDownload(source, format);
+        cacheDownload(cacheKey, output);
+      }
+    }
+
+    const filename = downloadFilename({
+      reference: row.reference_number,
+      photoType: row.photo_type || photoTypeFallback,
+      capturedAt: row.captured_at,
+      format,
+    });
+    res.setHeader('Content-Type', targetMime);
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    return res.send(output);
+  } catch (err) {
+    console.error('[admin] photo download failed:', err?.message || err);
+    return res.status(500).json({ error: 'Could not prepare the photo download' });
+  }
+}
+
+router.get('/photos/:photoId/download', audit('download_photo'), async (req, res) => {
+  await sendPhotoDownload({
+    req,
+    res,
+    table: 'submission_photos',
+    id: req.params.photoId,
+  });
+});
+
+router.get('/correction-photos/:id/download', audit('download_correction_evidence'), async (req, res) => {
+  await sendPhotoDownload({
+    req,
+    res,
+    table: 'correction_photos',
+    id: req.params.id,
+    photoTypeFallback: 'correction-evidence',
+  });
 });
 
 // ── FR-4.8 — quick search across LGA / ward / polling unit names ───
@@ -672,11 +789,27 @@ router.get('/correction-requests/:id', audit('view_correction_request_detail'), 
   if (!detail) return res.status(404).json({ error: 'Correction request not found' });
 
   const { rows: originalPhotos } = await pool.query(
-    `SELECT id, photo_type, mime_type, captured_at FROM submission_photos WHERE submission_id = $1`,
+    `SELECT id, photo_type, mime_type, captured_at,
+            capture_lat, capture_lng, gps_accuracy, capture_place,
+            location_country, location_region, location_city, location_district,
+            location_street, location_building, device_info,
+            image_width, image_height, orientation,
+            camera_make, camera_model, exif_captured_at, exif_lat, exif_lng,
+            metadata_source, is_modified, modification_details,
+            created_at AS uploaded_at
+     FROM submission_photos WHERE submission_id = $1`,
     [detail.submission_id]
   );
   const { rows: evidencePhotos } = await pool.query(
-    `SELECT id, mime_type, captured_at FROM correction_photos WHERE correction_request_id = $1`,
+    `SELECT id, mime_type, captured_at,
+            capture_lat, capture_lng, gps_accuracy, capture_place,
+            location_country, location_region, location_city, location_district,
+            location_street, location_building, device_info,
+            image_width, image_height, orientation,
+            camera_make, camera_model, exif_captured_at, exif_lat, exif_lng,
+            metadata_source, is_modified, modification_details,
+            created_at AS uploaded_at
+     FROM correction_photos WHERE correction_request_id = $1`,
     [detail.id]
   );
   const { rows: originalPartyVotes } = await pool.query(
@@ -862,15 +995,58 @@ router.post(
       // original (the correction is about figures, not the capture record);
       // the original submission_photos rows are NOT touched.
       const { rows: originalPhotos } = await client.query(
-        `SELECT photo_type, data, storage_path, mime_type, size_bytes, captured_at
+        `SELECT photo_type, data, storage_path, mime_type, size_bytes, captured_at,
+                capture_lat, capture_lng, gps_accuracy, capture_place,
+                location_country, location_region, location_city, location_district,
+                location_street, location_building, device_info,
+                image_width, image_height, orientation,
+                camera_make, camera_model, exif_captured_at, exif_lat, exif_lng,
+                metadata_source, is_modified, modification_details
          FROM submission_photos WHERE submission_id = $1`,
         [cr.submission_id]
       );
       for (const p of originalPhotos) {
         await client.query(
-          `INSERT INTO submission_photos (submission_id, photo_type, data, storage_path, mime_type, size_bytes, captured_at)
-           VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-          [successorId, p.photo_type, p.data, p.storage_path, p.mime_type, p.size_bytes, p.captured_at]
+          `INSERT INTO submission_photos
+             (submission_id, photo_type, data, storage_path, mime_type, size_bytes, captured_at,
+              capture_lat, capture_lng, gps_accuracy, capture_place,
+              location_country, location_region, location_city, location_district,
+              location_street, location_building, device_info,
+              image_width, image_height, orientation,
+              camera_make, camera_model, exif_captured_at, exif_lat, exif_lng,
+              metadata_source, is_modified, modification_details)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28)`,
+          [
+            successorId,
+            p.photo_type,
+            p.data,
+            p.storage_path,
+            p.mime_type,
+            p.size_bytes,
+            p.captured_at,
+            p.capture_lat,
+            p.capture_lng,
+            p.gps_accuracy,
+            p.capture_place,
+            p.location_country,
+            p.location_region,
+            p.location_city,
+            p.location_district,
+            p.location_street,
+            p.location_building,
+            p.device_info,
+            p.image_width,
+            p.image_height,
+            p.orientation,
+            p.camera_make,
+            p.camera_model,
+            p.exif_captured_at,
+            p.exif_lat,
+            p.exif_lng,
+            p.metadata_source,
+            p.is_modified,
+            p.modification_details,
+          ]
         );
       }
 
